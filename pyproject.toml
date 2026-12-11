@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "datamoll-provider-sdk"
+version = "0.4.1"
+description = "Official Datamoll Provider API SDK for Python async backends."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Datamoll" }]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Framework :: AsyncIO",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+keywords = ["datamoll", "provider-api", "sdk", "digital-goods", "telegram-bots"]
+dependencies = [
+  "httpx>=0.27,<1",
+  "pydantic>=2.7,<3",
+  "typing-extensions>=4.12",
+]
+
+[project.optional-dependencies]
+dev = [
+  "build>=1.2",
+  "pytest>=8.0",
+  "pytest-asyncio>=0.23",
+  "PyYAML>=6.0",
+]
+
+[project.urls]
+Homepage = "https://docs.datamollcore.com/sdk/"
+Documentation = "https://docs.datamollcore.com/sdk/"
+Source = "https://github.com/datamoll/provider-sdk-python"
+Issues = "https://github.com/datamoll/provider-sdk-python/issues"
+ProviderAPI = "https://docs.datamollcore.com/datamoll-external/reference.html"
+Changelog = "https://github.com/datamoll/provider-sdk-python/blob/main/CHANGELOG.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/datamoll_provider"]
+
+# The same file list in this monorepo and in the public repository, so the
+# sdist on PyPI is byte for byte the self-hosted one.
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "src/datamoll_provider",
+  "tests",
+  "examples",
+  "README.md",
+  "CHANGELOG.md",
+  "VERSIONING.md",
+  "LICENSE",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

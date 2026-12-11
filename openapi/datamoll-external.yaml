@@ -1,0 +1,3706 @@
+openapi: 3.0.3
+info:
+  title: Datamoll External Provider API
+  version: 1.2.0
+  license:
+    name: Proprietary
+    url: https://docs.datamollcore.com
+  description: |
+    Public server-to-server API for partner stores, marketplaces, widgets,
+    and integration adapters that buy digital goods from Datamoll.
+
+    Purchases normally complete synchronously. A successful `201` response
+    contains the delivered credentials immediately and keeps the existing
+    contract unchanged. Datamoll External asynchronous overload recovery is
+    enabled by default, so overload may instead return `202 order_processing`.
+    That response means the purchase was durably accepted, not failed. Poll the
+    same `external_order_id` (or retry the original request with the same
+    idempotency key) until the final order is returned. Never create a new key
+    for a processing order. Datamoll can disable this behavior per partner while
+    an integration is being updated or investigated.
+
+    Rate limiting:
+    - Baseline public quota is 240 requests per 60 seconds for the authenticated provider key and source IP bucket.
+    - For integration planning, treat this as 240 requests per 60 seconds per provider key and source IP bucket.
+    - Successful responses expose `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset`.
+    - `429` responses also include `Retry-After`.
+    - Datamoll may apply an additional aggregate source-IP abuse guard; always treat returned headers as the source of truth.
+
+    Request correlation:
+    - Every API response includes `X-Request-ID`.
+    - Clients may send a stable `X-Request-ID` up to 128 visible ASCII characters; Datamoll echoes safe values and generates a new id when the header is missing or invalid.
+    - Include `X-Request-ID` when contacting Datamoll support about a failed request.
+
+    Client identity:
+    - Server-to-server clients should send an explicit stable `User-Agent`, for example `partner-store/1.0 (+https://partner.example/support)`.
+    - Default generic library User-Agents such as `Python-urllib/...` may be rejected by edge protection with an HTML `403` / code `1010` before the request reaches the API.
+    - Do not include `api_key`, `api_secret`, or other credentials in `User-Agent`.
+  x-error-contract-zone:
+    envelope: structured
+    schema-ref: "#/components/schemas/ErrorEnvelope"
+    note: |
+      This OpenAPI document covers Datamoll External contract only:
+      {"error": {"code": "...", "message": "...", "details": ...}}.
+servers:
+  - url: https://datamollcore.com/api/v1/provider
+    description: Production
+tags:
+  - name: Account
+    description: Authenticated partner account and balance operations.
+  - name: Catalog
+    description: Partner categories, products, stock, and localized catalog reads.
+  - name: Orders
+    description: Instant purchase creation and order lookup/recovery operations.
+  - name: Telegram login codes
+    # Shown as "Telegram": the section covers every Telegram-only part of the
+    # API. The name itself stays, because links and SDK groups point at it.
+    x-displayName: Telegram
+    description: |
+      Everything specific to Telegram accounts bought through this API, in
+      four parts: placing the order, what the order contains, the files of
+      the accounts (one account, or one archive for the whole order) and
+      login codes.
+
+      ### 1. Placing an order
+
+      Telegram accounts are ordered like any other product, with
+      `POST /orders`. Two product fields in `GET /catalog` and
+      `GET /products/{product_id}` tell what a product supports:
+
+      - `telegram_login_code: true`: the accounts are delivered as
+        `+phone|link` and have a login code (part 4);
+      - `telegram_order_archive: true`: the order can be created with one
+        archive for all its accounts.
+
+      Other products, including Telegram products without these fields, have
+      neither login codes nor an archive.
+
+      **An order with an archive**
+
+      Downloading the files of a large order one account at a time takes one
+      request per account. To get them as one archive, send `archive: true`
+      in `POST /orders`.
+
+      - On a product without `telegram_order_archive`, `archive: true` is
+        refused with `422 archive_not_supported` and nothing is charged.
+      - An archive order is assembled as one batch, so it can take fewer
+        accounts than `stock` shows. When it cannot be filled, the answer is
+        `409 out_of_stock` with the number available for an archive order;
+        create a new order for that many, or a new order without `archive`.
+      - To take the archive when it can be assembled and an ordinary order
+        otherwise, add `archive_fallback: true`. The order is then created
+        by the same request either way, also for a product without
+        `telegram_order_archive`; `archive_url` is present only when the
+        archive was assembled, so check for the field.
+      - `archive` and `archive_fallback` are part of the request: a retry
+        must repeat them. The same `external_order_id` or `Idempotency-Key`
+        with other values is `422 idempotency_mismatch`.
+      - Orders created without `archive: true` never get the archive link
+        later.
+
+      ### 2. What an order contains
+
+      Accounts of products with `telegram_login_code: true` come one per
+      element of `items`, as `+phone|link` without spaces. `link` is the
+      account's own page. Orders delivered before October 2026 keep the
+      earlier line `files-url | +phone | code-url`, where the first field is
+      the files link.
+
+      An order created with the archive also carries `archive_url`; `items`
+      stay the same, so login codes and per-account links work as usual.
+
+      ### 3. Account files and the order archive
+
+      **Files of one account**
+
+      The files of an account (session, TDATA) are one ZIP at `link` +
+      `/download`: request that address, not `link` itself, which opens the
+      one-time login code. Save each file on your side: a link works for 30
+      days after the order and allows up to 5 downloads.
+
+      **One archive for the whole order**
+
+      `archive_url` is one ZIP with the files of every account of the order.
+      Its folder layout depends on the product; file and folder names carry
+      the phone numbers.
+
+      - `archive_url` is returned by `POST /orders` and by every read of the
+        full order (`GET /orders/{order_id}`, by `external_order_id`, by
+        idempotency key) for 30 days after the order. Request it with `GET`,
+        download it once and keep the file.
+      - After a refund of any account of the order the link is no longer
+        returned.
+
+      ### 4. Login codes
+
+      The buyer logs in by phone number and gets the confirmation code and the
+      2FA password from you, without leaving your site or bot.
+
+      Only Telegram accounts delivered as one line `+phone|link` have a login
+      code. Other products, and Telegram accounts delivered as files only,
+      have none: `GET /orders/{order_id}/login-code` lists no phone for them.
+
+      **How to add it to your store**
+
+      1. When you sync the catalog, look for `telegram_login_code: true` on
+         products (`GET /catalog`, `GET /products/{product_id}`). Telegram
+         products with this field support login codes through this API;
+         other products, including Telegram products without login codes,
+         omit it. Mark products by this field, not by category.
+      2. After the purchase, call `GET /orders/{order_id}/login-code` and show
+         the "Log in" button for phones with status `available`.
+      3. When the buyer presses it, run the flow below.
+
+      **Flow: one button for the buyer**
+
+      1. The buyer presses "Log in". Call `POST /login-code/prepare` with the
+         order and the phone.
+      2. Show the phone and ask the buyer to enter it in Telegram.
+      3. Right away call `POST /login-code/collect` and repeat it while it
+         answers `pending` or `timeout`. Each call answers as soon as the
+         code arrives, or after about 15-25 seconds without it.
+      4. `delivered` carries the code and the 2FA password: show both.
+
+      Call `prepare` before the buyer enters the phone in Telegram. A code
+      sent earlier is not caught, and the buyer has to start again.
+
+      **Show the buyer before the first click**
+
+      - Do not sign in to the account any other way (session files, TDATA,
+        another device) while the code is requested: Telegram may end the
+        session, and such an account is not refunded.
+      - The code is issued once per account and cannot be requested again.
+
+      **Limits**
+
+      - A code can be requested for up to 30 days after the order; the exact
+        deadline of each phone is its `available_until`. The files link of the
+        phone's delivery line stops working at the same time.
+      - The phone lists (`GET /orders/{order_id}/login-code` and its
+        `external_order_id` variant) allow 120 requests per minute per key.
+        `prepare` and `collect` share 60 requests per minute per key; calls
+        that reach the code service are limited to 20 per minute per partner,
+        under a shared limit for all partners. Over a limit: `429` with
+        `Retry-After`.
+      - `503 retry_later`: the code service is busy or did not answer, or
+        other codes of the same partner are being fetched at that moment.
+        Wait `Retry-After` seconds and call again; a code that already
+        arrived is kept. If the same phone still gets `retry_later` after
+        2 minutes, stop and contact support with `X-Request-ID`.
+      - `prepare` usually answers within 10 seconds, but takes up to 35
+        seconds when the supplier signs in to the account slowly, and
+        `collect` answers within 25 seconds: give both client timeouts of at
+        least 40 seconds. If `prepare` times out on your side, call it again
+        for the same phone: a request opened meanwhile is returned with
+        `reused: true`. A
+        `collect` made while the previous one for the same `request_id` still
+        waits does not start a second wait: it returns the code if that call
+        gets it, `expired` if that call ends the request, and otherwise
+        `pending` within 15 seconds. A lost `delivered` answer is returned
+        again for 5 minutes to the same `request_id`; do not call `prepare`
+        after a lost answer.
+
+      The `link` of the delivered line opens the same one-time code. Hide it
+      from the buyer when you use these methods, otherwise the code may be
+      spent there and the methods answer `already_used`.
+  - name: Disputes
+    description: Partner dispute submission and status lookup. Creation is pending-only; financial resolution is moderated by Datamoll admins.
+security:
+  - ProviderKeyHeader: []
+paths:
+  /balance:
+    get:
+      tags:
+        - Account
+      x-error-contract: datamoll
+      summary: Get partner balance
+      operationId: getProviderBalance
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+      responses:
+        "200":
+          description: Partner balance and available credit.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderBalanceResponse"
+              examples:
+                success:
+                  value:
+                    partner_id: 72
+                    balance: "1000.00"
+                    total_balance: "1000.00"
+                    held_balance: "0.00"
+                    active_holds_count: 0
+                    credit_limit: "0.00"
+                    available_balance: "1000.00"
+                    currency: USD
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /categories:
+    get:
+      tags:
+        - Catalog
+      x-error-contract: datamoll
+      summary: List partner categories
+      operationId: listProviderCategories
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - $ref: "#/components/parameters/LanguageQuery"
+        - $ref: "#/components/parameters/AcceptLanguageHeader"
+      responses:
+        "200":
+          description: Active categories available to the authenticated partner.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderCategoriesResponse"
+              examples:
+                success:
+                  value:
+                    partner_id: 72
+                    items:
+                      - category_id: 2
+                        name: Accounts
+                        slug: accounts
+                        parent_id: null
+                        parent_name: null
+                        description: null
+                        icon: null
+                        sort_order: 0
+                        product_count: 15
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "422":
+          $ref: "#/components/responses/LanguageOrValidationError"
+  /catalog:
+    get:
+      tags:
+        - Catalog
+      x-error-contract: datamoll
+      summary: List partner catalog
+      description: |
+        Returns products enabled for the partner with current sellable stock,
+        partner price, category, and metadata. Use `language` to request a
+        preferred localized representation. If `language` is omitted, Datamoll
+        resolves content using partner default language, then `Accept-Language`,
+        then canonical `ru`. Use `after_id` for keyset pagination and
+        `updated_since` for delta sync. `updated_since` is not a tombstone feed,
+        so partners still need periodic full sync to remove items that were
+        disabled, deleted, or removed from the partner matrix.
+      operationId: listProviderCatalog
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/AfterId"
+        - $ref: "#/components/parameters/CategoryId"
+        - $ref: "#/components/parameters/UpdatedSince"
+        - $ref: "#/components/parameters/OnlyInStock"
+        - $ref: "#/components/parameters/LanguageQuery"
+        - $ref: "#/components/parameters/DescriptionQuery"
+        - $ref: "#/components/parameters/AcceptLanguageHeader"
+      responses:
+        "200":
+          description: Catalog page.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderCatalogResponse"
+              examples:
+                success:
+                  value:
+                    partner_id: 72
+                    items:
+                      - product_id: 5
+                        name: Facebook USA
+                        price: "10.00"
+                        currency: USD
+                        stock: 12
+                        min_order: 1
+                        max_order: 3
+                        category_id: 2
+                        category_name: Accounts
+                        description: Fresh accounts
+                        country: us
+                        image_url: https://datamollcore.com/static/avatars/5/avatar.png
+                        content_language: en
+                        available_languages:
+                          - ru
+                          - en
+                        fallback_applied: false
+                        updated_at: "2026-04-13T08:00:00Z"
+                    limit: 100
+                    has_more: false
+                    next_after_id: null
+                    only_in_stock: false
+                    category_id: null
+                    updated_since: null
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "422":
+          $ref: "#/components/responses/LanguageOrValidationError"
+  /products/{product_id}/stock:
+    get:
+      tags: [Catalog]
+      x-error-contract: datamoll
+      summary: Read current availability for one product
+      operationId: getProviderProductStock
+      description: |
+        Narrow authenticated availability read for post-sale reconciliation.
+        Returns current partner-visible stock without the product-details cache.
+        This is not a reservation and does not contact an upstream supplier;
+        purchase remains authoritative. Reusable purchase caps are preserved.
+        Use bounded server-side calls, retain normal catalog sync, and budget
+        these calls within the shared API quota. Do not poll from browsers or
+        interpret timeout/auth/404/429/5xx responses as zero stock.
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - $ref: "#/components/parameters/ProductId"
+      responses:
+        "200":
+          description: Current partner-visible availability, not a reservation.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [product_id, stock]
+                properties:
+                  product_id:
+                    type: integer
+                  stock:
+                    type: integer
+                    minimum: 0
+              example: {product_id: 5, stock: 0}
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Product unavailable to this partner; not a zero-stock result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: Bounded stock read unavailable; retain the last observation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /products/{product_id}:
+    get:
+      tags:
+        - Catalog
+      x-error-contract: datamoll
+      summary: Get product details
+      operationId: getProviderProduct
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - $ref: "#/components/parameters/ProductId"
+        - $ref: "#/components/parameters/LanguageQuery"
+        - $ref: "#/components/parameters/DescriptionQuery"
+        - $ref: "#/components/parameters/AcceptLanguageHeader"
+      responses:
+        "200":
+          description: Product details.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+            Content-Language:
+              description: Actual language of `name` and `description` in the response body.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderProduct"
+              examples:
+                success:
+                  value:
+                    product_id: 5
+                    name: Facebook USA
+                    price: "10.00"
+                    currency: USD
+                    stock: 12
+                    min_order: 1
+                    max_order: 3
+                    category_id: 2
+                    category_name: Accounts
+                    description: |-
+                      Fresh accounts.
+
+                      Rules
+                      Check the accounts within 24 hours.
+
+                      Refund policy
+                      An account that does not log in is replaced.
+                    country: us
+                    image_url: https://datamollcore.com/static/avatars/5/avatar.png
+                    content_language: en
+                    available_languages:
+                      - ru
+                      - en
+                    fallback_applied: false
+                    updated_at: "2026-04-13T08:00:00Z"
+                description_product:
+                  summary: With description=product
+                  value:
+                    product_id: 5
+                    name: Facebook USA
+                    price: "10.00"
+                    currency: USD
+                    stock: 12
+                    min_order: 1
+                    max_order: 3
+                    category_id: 2
+                    category_name: Accounts
+                    description: Fresh accounts.
+                    faq: null
+                    rules: Check the accounts within 24 hours.
+                    refund_policy: An account that does not log in is replaced.
+                    country: us
+                    image_url: https://datamollcore.com/static/avatars/5/avatar.png
+                    content_language: en
+                    available_languages:
+                      - ru
+                      - en
+                    fallback_applied: false
+                    updated_at: "2026-04-13T08:00:00Z"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Product is not available to the authenticated partner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                product_not_found:
+                  value:
+                    error:
+                      code: product_not_found
+                      message: Product not found
+                      details: null
+        "422":
+          $ref: "#/components/responses/LanguageOrValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /orders:
+    get:
+      tags:
+        - Orders
+      x-error-contract: datamoll
+      summary: List partner orders
+      description: |
+        Returns the authenticated partner's order history for reconciliation.
+        This list intentionally returns order summaries without delivered
+        credential lines. Use `GET /orders/{order_id}`,
+        `GET /orders/by-external-id/{external_order_id}`, or
+        `GET /orders/by-idempotency` to redeliver the full order response with
+        `items`.
+      operationId: listProviderOrders
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/AfterId"
+        - $ref: "#/components/parameters/OrderStatusQuery"
+        - $ref: "#/components/parameters/ProductIdQuery"
+        - $ref: "#/components/parameters/ExternalOrderIdQuery"
+        - $ref: "#/components/parameters/CreatedFrom"
+        - $ref: "#/components/parameters/CreatedTo"
+      responses:
+        "200":
+          description: Order summary page.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderOrderListResponse"
+              examples:
+                success:
+                  value:
+                    partner_id: 72
+                    items:
+                      - order_id: 4012
+                        external_order_id: partner-order-10001
+                        status: fulfilled
+                        payment_status: paid
+                        product_id: 5
+                        quantity: 1
+                        unit_price: "10.00"
+                        total_amount: "10.00"
+                        currency: USD
+                        created_at: "2026-04-13T08:10:00Z"
+                    limit: 100
+                    has_more: false
+                    next_after_id: null
+                    after_id: null
+                    status: fulfilled
+                    product_id: null
+                    external_order_id: null
+                    created_from: null
+                    created_to: null
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          description: Invalid filter value or request validation failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                invalid_order_filter:
+                  value:
+                    error:
+                      code: invalid_order_filter
+                      message: Invalid order status. Use pending, fulfilled, or cancelled.
+                      details: null
+                validation_error:
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Validation error
+                      details: null
+        "429":
+          $ref: "#/components/responses/RateLimited"
+    post:
+      tags:
+        - Orders
+      x-error-contract: datamoll
+      summary: Create purchase order
+      description: |
+        Creates an idempotent purchase and returns delivered credentials in the
+        response. Send either `Idempotency-Key` or `external_order_id`. Datamoll
+        recommends always sending `external_order_id` from the partner order
+        system for recovery. The normal path remains synchronous and returns
+        `201` with credentials. Asynchronous overload recovery is enabled by
+        default. An integration can receive `202 order_processing`; treat it as
+        accepted, retain the same request
+        identity, and poll `GET /orders/by-external-id/{external_order_id}`.
+        Do not create a replacement order or a new idempotency key.
+      operationId: createProviderOrder
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Stable idempotency value for retries.
+          schema:
+            type: string
+            minLength: 1
+          example: partner-order-10001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderOrderRequest"
+            examples:
+              one_item:
+                value:
+                  product_id: 5
+                  quantity: 1
+                  external_order_id: partner-order-10001
+              telegram_order_with_archive:
+                summary: Telegram accounts with one archive for the order
+                value:
+                  product_id: 12
+                  quantity: 200
+                  external_order_id: partner-order-10002
+                  archive: true
+      responses:
+        "201":
+          description: New order created and fulfilled.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderOrderResponse"
+              examples:
+                created:
+                  value:
+                    order_id: 4012
+                    external_order_id: partner-order-10001
+                    status: fulfilled
+                    payment_status: paid
+                    product_id: 5
+                    quantity: 1
+                    unit_price: "10.00"
+                    total_amount: "10.00"
+                    currency: USD
+                    items:
+                      - login:password
+                    created_at: "2026-04-13T08:10:00Z"
+                    reused_existing: false
+                created_with_archive:
+                  summary: "Telegram order created with `archive: true`"
+                  value:
+                    order_id: 4013
+                    external_order_id: partner-order-10002
+                    status: fulfilled
+                    payment_status: paid
+                    product_id: 12
+                    quantity: 2
+                    unit_price: "0.40"
+                    total_amount: "0.80"
+                    currency: USD
+                    items:
+                      - "+447700900123|https://files.example.com/c/Jq3mT8xYp0Zr5Lw2"
+                      - "+447700900124|https://files.example.com/c/Vb7nK1sDf4Gh9Qe6"
+                    created_at: "2026-10-12T08:10:00Z"
+                    reused_existing: false
+                    archive_url: https://files.example.com/oarc/4013.1.1778668200.5f2c9a1b7d3e4f6a8b0c1d2e
+        "200":
+          description: Idempotent replay; the same order is returned without another balance charge.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderOrderResponse"
+              examples:
+                reused:
+                  value:
+                    order_id: 4012
+                    external_order_id: partner-order-10001
+                    status: fulfilled
+                    payment_status: paid
+                    product_id: 5
+                    quantity: 1
+                    unit_price: "10.00"
+                    total_amount: "10.00"
+                    currency: USD
+                    items:
+                      - login:password
+                    created_at: "2026-04-13T08:10:00Z"
+                    reused_existing: true
+        "202":
+          $ref: "#/components/responses/OrderProcessing"
+        "400":
+          description: Missing idempotency value or invalid order request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                missing_idempotency_key:
+                  value:
+                    error:
+                      code: missing_idempotency_key
+                      message: Provide Idempotency-Key header or external_order_id
+                      details: null
+                order_validation_error:
+                  value:
+                    error:
+                      code: order_validation_error
+                      message: Invalid order request
+                      details: null
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Partner balance or credit is not enough for the order.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                insufficient_balance:
+                  value:
+                    error:
+                      code: insufficient_balance
+                      message: Not enough partner balance
+                      details: null
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Product or stock is unavailable at purchase time.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                out_of_stock:
+                  value:
+                    error:
+                      code: out_of_stock
+                      message: "Not enough provider stock. Requested: 2, available: 0"
+                      details: null
+                out_of_stock_for_archive:
+                  summary: "`archive: true` and fewer accounts can be assembled as one batch"
+                  value:
+                    error:
+                      code: out_of_stock
+                      message: "Not enough stock for an archive order. Requested: 200, available: 120"
+                      details: null
+                product_unavailable:
+                  value:
+                    error:
+                      code: product_unavailable
+                      message: Product is unavailable for partner
+                      details: null
+                ownership_conflict:
+                  value:
+                    error:
+                      code: ownership_conflict
+                      message: Account is already owned by another marketplace
+                      details: null
+        "422":
+          description: |
+            Validation failure, idempotency key mismatch, or `archive: true`
+            on a product without `telegram_order_archive`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                idempotency_mismatch:
+                  value:
+                    error:
+                      code: idempotency_mismatch
+                      message: Idempotency key was already used with a different purchase payload
+                      details: null
+                archive_not_supported:
+                  summary: "`archive: true` on a product that has no order archive"
+                  value:
+                    error:
+                      code: archive_not_supported
+                      message: This product does not support an order archive
+                      details: null
+        "503":
+          description: |
+            Order processing exceeded the synchronous time budget or capacity is
+            temporarily unavailable. The final state may be unknown; retry only
+            with the same idempotency key or reconcile by `external_order_id`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                order_timeout:
+                  value:
+                    error:
+                      code: order_timeout
+                      message: Order processing exceeded the time limit; final status is unknown. Retry with the same Idempotency-Key or query the order status before creating a new key.
+                      details:
+                        retry: same_idempotency_key
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /transactions:
+    get:
+      tags:
+        - Account
+      x-error-contract: datamoll
+      summary: List partner balance transactions
+      description: |
+        Returns partner-visible balance ledger rows for reconciliation:
+        `purchase`, `credit`, `debit`, and `dispute_refund`. Operational
+        funding rows are internal and are not part of the public balance
+        history. `created_by` is a public source label, not an internal
+        operator username; manual adjustment descriptions may be generic.
+      operationId: listProviderTransactions
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/AfterId"
+        - $ref: "#/components/parameters/TransactionTypeQuery"
+        - $ref: "#/components/parameters/CreatedFrom"
+        - $ref: "#/components/parameters/CreatedTo"
+      responses:
+        "200":
+          description: Partner balance transaction page.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderTransactionListResponse"
+              examples:
+                success:
+                  value:
+                    partner_id: 72
+                    items:
+                      - id: 501
+                        type: purchase
+                        amount: "-10.00"
+                        balance_after: "990.00"
+                        currency: USD
+                        product_id: 5
+                        product_name: Facebook USA
+                        quantity: 1
+                        reference_id: provider_purchase:4012
+                        order_id: 4012
+                        external_order_id: partner-order-10001
+                        description: partner-order-10001
+                        created_by: provider_api
+                        created_at: "2026-04-13T08:10:00Z"
+                    limit: 100
+                    has_more: false
+                    next_after_id: null
+                    after_id: null
+                    type: purchase
+                    created_from: null
+                    created_to: null
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          description: Invalid filter value or request validation failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                invalid_transaction_filter:
+                  value:
+                    error:
+                      code: invalid_transaction_filter
+                      message: Invalid transaction type. Use purchase, credit, debit, or dispute_refund.
+                      details: null
+                validation_error:
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Validation error
+                      details: null
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /orders/by-idempotency:
+    get:
+      tags:
+        - Orders
+      x-error-contract: datamoll
+      summary: Get order by idempotency key
+      operationId: getProviderOrderByIdempotency
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: idempotency_key
+          in: query
+          required: true
+          description: Original idempotency value sent to `POST /orders`.
+          schema:
+            type: string
+            minLength: 1
+          example: partner-order-10001
+      responses:
+        "200":
+          $ref: "#/components/responses/OrderFound"
+        "202":
+          $ref: "#/components/responses/OrderProcessing"
+        "400":
+          description: Missing or blank idempotency key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                missing_idempotency_key:
+                  value:
+                    error:
+                      code: missing_idempotency_key
+                      message: Provide Idempotency-Key header or external_order_id
+                      details: null
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/OrderNotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /orders/by-external-id/{external_order_id}:
+    get:
+      tags:
+        - Orders
+      x-error-contract: datamoll
+      summary: Get order by partner external order id
+      operationId: getProviderOrderByExternalId
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: external_order_id
+          in: path
+          required: true
+          description: Partner-side order id sent to `POST /orders`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+          example: partner-order-10001
+      responses:
+        "200":
+          $ref: "#/components/responses/OrderFound"
+        "202":
+          $ref: "#/components/responses/OrderProcessing"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/OrderNotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /orders/{order_id}:
+    get:
+      tags:
+        - Orders
+      x-error-contract: datamoll
+      summary: Get order by Datamoll order id
+      operationId: getProviderOrder
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: order_id
+          in: path
+          required: true
+          description: Datamoll order id returned by `POST /orders`.
+          schema:
+            type: integer
+            minimum: 1
+          example: 4012
+      responses:
+        "200":
+          $ref: "#/components/responses/OrderFound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/OrderNotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /orders/{order_id}/login-code:
+    get:
+      tags:
+        - Telegram login codes
+      x-error-contract: datamoll
+      summary: Get order phones by Datamoll order id
+      operationId: getProviderOrderLoginCodes
+      description: |
+        Phones of the order and whether each can still get a login code.
+        Answered from Datamoll data without contacting the code service, so it
+        is cheap to call when you render an order page.
+
+        - `available`: a code can be requested.
+        - `used`: the code was already issued. A code taken through the
+          `link` of the delivered line shows here once `prepare` or
+          `collect` finds it spent.
+        - `unavailable`: the account was returned or refunded, the code
+          service refused it (`blocked`), or the 30-day window is over.
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: order_id
+          in: path
+          required: true
+          description: Datamoll order id returned by `POST /orders`.
+          schema:
+            type: integer
+            minimum: 1
+          example: 4012
+      responses:
+        "200":
+          $ref: "#/components/responses/LoginCodeOrderFound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/LoginCodeOrderNotFound"
+        "409":
+          $ref: "#/components/responses/LoginCodeOrderNotDelivered"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /orders/by-external-id/{external_order_id}/login-code:
+    get:
+      tags:
+        - Telegram login codes
+      x-error-contract: datamoll
+      summary: Get order phones by partner external order id
+      operationId: getProviderOrderLoginCodesByExternalId
+      description: Same as `GET /orders/{order_id}/login-code`, by the order id you sent to `POST /orders`.
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: external_order_id
+          in: path
+          required: true
+          description: Partner-side order id sent to `POST /orders`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+          example: partner-order-10001
+      responses:
+        "200":
+          $ref: "#/components/responses/LoginCodeOrderFound"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/LoginCodeOrderNotFound"
+        "409":
+          $ref: "#/components/responses/LoginCodeOrderNotDelivered"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /login-code/prepare:
+    post:
+      tags:
+        - Telegram login codes
+      x-error-contract: datamoll
+      summary: Start a login-code request
+      operationId: prepareProviderLoginCode
+      description: |
+        Starts waiting for the Telegram code of one account. Call it before the
+        buyer enters the phone in Telegram.
+
+        Pass exactly one of `order_id` and `external_order_id`. Repeating the
+        call for the same phone while the request lives returns the same
+        `request_id` with `reused: true` and costs nothing. The request lives
+        5 minutes (`expires_at`); after that `collect` answers `expired`.
+
+        It usually answers within 10 seconds, but up to 35 seconds when the
+        supplier signs in to the account slowly; give it a client timeout of
+        at least 40 seconds. After a timeout on your side, call it again for
+        the same phone.
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderLoginCodePrepareRequest"
+            example:
+              order_id: 4012
+              phone: "+447700900123"
+      responses:
+        "200":
+          description: The request is started; show the phone to the buyer.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderLoginCodePrepareResponse"
+              example:
+                status: prepared
+                request_id: Hq1V2r0lqYkq3n9eZ6m0dYp8rW2x5a7T
+                expires_at: "2026-10-01T09:05:00.062066Z"
+                reused: false
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: The order, the phone or the feature is not found.
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                order_not_found:
+                  value:
+                    error:
+                      code: order_not_found
+                      message: Order not found for this partner
+                      details: null
+                order_account_not_found:
+                  value:
+                    error:
+                      code: order_account_not_found
+                      message: This phone does not belong to the order
+                      details: null
+                login_code_unavailable:
+                  value:
+                    error:
+                      code: login_code_unavailable
+                      message: Login codes are not available
+                      details: null
+        "409":
+          $ref: "#/components/responses/LoginCodeRefused"
+        "422":
+          $ref: "#/components/responses/LoginCodePhoneOrValidationError"
+        "429":
+          $ref: "#/components/responses/LoginCodeRateLimited"
+        "503":
+          $ref: "#/components/responses/LoginCodeBusy"
+  /login-code/collect:
+    post:
+      tags:
+        - Telegram login codes
+      x-error-contract: datamoll
+      summary: Wait for the login code
+      operationId: collectProviderLoginCode
+      description: |
+        Waits up to 15 seconds for the code of a prepared request: answers as
+        soon as the code arrives, otherwise in about 15-25 seconds. Give it a
+        client timeout of at least 40 seconds.
+
+        - `pending`, `timeout`: no code yet. Call again with the same
+          `request_id`.
+        - `delivered`: `code` and `password` (2FA) are in the answer. Show both;
+          the account's only code is spent.
+        - `expired`: the request is older than 5 minutes or unknown, or the
+          code service no longer knows it. Start again with `prepare`.
+
+        `replayed: true` marks an answer repeated after a lost response.
+        `has_2fa: false` and `password: null` mean the account has no 2FA
+        password.
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderLoginCodeCollectRequest"
+            example:
+              request_id: Hq1V2r0lqYkq3n9eZ6m0dYp8rW2x5a7T
+      responses:
+        "200":
+          description: The current state of the request.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderLoginCodeCollectResponse"
+              examples:
+                delivered:
+                  value:
+                    status: delivered
+                    code: "48213"
+                    password: correct-horse
+                    has_2fa: true
+                    replayed: false
+                waiting:
+                  value:
+                    status: timeout
+                    code: null
+                    password: null
+                    has_2fa: null
+                    replayed: null
+                expired:
+                  value:
+                    status: expired
+                    code: null
+                    password: null
+                    has_2fa: null
+                    replayed: null
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: The request belongs to another partner, or the feature is off.
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                login_code_not_found:
+                  value:
+                    error:
+                      code: login_code_not_found
+                      message: Unknown request
+                      details: null
+                login_code_unavailable:
+                  value:
+                    error:
+                      code: login_code_unavailable
+                      message: Login codes are not available
+                      details: null
+        "409":
+          $ref: "#/components/responses/LoginCodeRefused"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/LoginCodeRateLimited"
+        "503":
+          $ref: "#/components/responses/LoginCodeBusy"
+  /disputes:
+    post:
+      tags:
+        - Disputes
+      x-error-contract: datamoll
+      summary: Create pending dispute
+      description: |
+        Creates a pending dispute for an existing partner order. This endpoint
+        never refunds partner balance, debits suppliers, or changes account
+        statuses. Datamoll admins review the dispute and resolve it separately.
+
+        New disputes can be opened within 24 hours after order delivery. One
+        order can have several disputes inside this window, but the same
+        account cannot be submitted to disputes more than once. After the
+        window expires, the request fails with `409 dispute_window_expired`.
+        Idempotent replay of a dispute that was already created remains
+        available.
+
+        If `items` are provided, each submitted credential line must be exactly
+        the same string Datamoll returned in the original order response
+        `items` array. Datamoll hashes each submitted line internally with
+        SHA-256 and compares it only with accounts delivered in the referenced
+        order. If any line is not found, the request fails with
+        `422 account_not_found` and no dispute is created.
+
+        If `items` is omitted, Datamoll treats the request as a whole-order
+        dispute. If any account in that order has already been submitted to a
+        dispute, the request fails with `409 duplicate_dispute_account`; send
+        only the still-undisputed account lines when creating another dispute
+        for the same order.
+
+        **Screenshots.** `evidence` takes up to 3 pictures (PNG, JPEG or WebP,
+        at most 2 MiB each, each side at most 10000 px) as base64 in the same
+        JSON body. Datamoll reads the type from the file itself, removes its
+        metadata (location, device, text) without changing the picture, and
+        stores it encrypted with the dispute. Pictures are never sent to
+        suppliers. A request body may be up to 9 MB with screenshots; without
+        them the limit stays 256 KB (`413 request_too_large`). At most 60
+        disputes with screenshots per hour. A retry with the same idempotency
+        value returns the dispute it created and never adds or replaces its
+        pictures. Read them back with
+        `GET /disputes/{dispute_id}/evidence/{position}`; the operator's
+        pictures of a shown decision with
+        `GET /disputes/{dispute_id}/reply-evidence/{position}`. Pictures are
+        deleted 90 days after the decision.
+
+        Treat downloaded pictures as untrusted files: show them to your own
+        buyers only as images (for example with `Content-Type` from our
+        response and `X-Content-Type-Options: nosniff`), never as HTML.
+      operationId: createProviderDispute
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Stable idempotency value for retries. Required unless `external_dispute_id` is provided.
+          schema:
+            type: string
+            minLength: 1
+          example: dispute-10001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderDisputeCreateRequest"
+            examples:
+              item_dispute:
+                value:
+                  order_id: 4012
+                  external_dispute_id: ticket-555
+                  reason: Account credentials are invalid
+                  items:
+                    - login:password
+              whole_order:
+                value:
+                  external_order_id: partner-order-10001
+                  external_dispute_id: ticket-556
+                  reason: Whole order is invalid
+              with_screenshot:
+                value:
+                  order_id: 4012
+                  external_dispute_id: ticket-557
+                  reason: Account is banned at first login, see screenshot
+                  items:
+                    - login:password
+                  evidence:
+                    - content_type: image/png
+                      data: iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==
+      responses:
+        "201":
+          description: New pending dispute created.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderDisputeResponse"
+              examples:
+                created:
+                  value:
+                    id: 55
+                    channel_id: 72
+                    partner_name: Partner Store
+                    order_id: 4012
+                    external_order_id: partner-order-10001
+                    external_dispute_id: ticket-555
+                    product_id: 5
+                    product_name: null
+                    status: pending
+                    resolution: null
+                    reason: Account credentials are invalid
+                    admin_reason: null
+                    requested_count: 1
+                    matched_count: 1
+                    refund_amount: "0.00"
+                    created_at: "2026-05-08T10:00:00Z"
+                    resolved_at: null
+                    reused_existing: false
+                    evidence_count: 0
+                    reply_evidence_count: 0
+                    items:
+                      - id: 70
+                        product_id: 5
+                        status: pending
+                        resolution: null
+                        partner_refund_amount: "0.00"
+                        submitted_preview: login:password
+                        created_at: "2026-05-08T10:00:00Z"
+                        resolved_at: null
+        "200":
+          description: Idempotent replay; the existing dispute is returned without creating another dispute.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderDisputeResponse"
+        "400":
+          description: Missing idempotency value or invalid dispute request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                missing_idempotency_key:
+                  value:
+                    error:
+                      code: missing_idempotency_key
+                      message: Provide Idempotency-Key header or external_dispute_id
+                      details: null
+                missing_order_reference:
+                  value:
+                    error:
+                      code: missing_order_reference
+                      message: Provide order_id or external_order_id
+                      details: null
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/OrderNotFound"
+        "409":
+          description: Dispute window expired, the requested accounts are already refunded or already have a dispute, or screenshots are not accepted now.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                dispute_window_expired:
+                  value:
+                    error:
+                      code: dispute_window_expired
+                      message: Disputes can be opened within 24 hours after order delivery
+                      details:
+                        window_hours: 24
+                        order_created_at: "2026-05-10T10:00:00+00:00"
+                        deadline_at: "2026-05-11T10:00:00+00:00"
+                duplicate_dispute_account:
+                  value:
+                    error:
+                      code: duplicate_dispute_account
+                      message: Some order accounts already have a dispute
+                      details:
+                        count: 1
+                account_already_refunded:
+                  value:
+                    error:
+                      code: account_already_refunded
+                      message: Some order accounts have already been refunded
+                      details:
+                        count: 1
+                evidence_unavailable:
+                  value:
+                    error:
+                      code: evidence_unavailable
+                      message: Screenshots are not accepted now; open the dispute without them
+                      details: null
+        "413":
+          description: Request body too large (9 MB with screenshots, 256 KB without).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                request_too_large:
+                  value:
+                    error:
+                      code: request_too_large
+                      message: Request body is too large
+                      details:
+                        max_bytes: 9437184
+                        max_bytes_without_evidence: 262144
+        "422":
+          description: Validation failure, a refused screenshot, or a submitted account was not found in the order.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                account_not_found:
+                  value:
+                    error:
+                      code: account_not_found
+                      message: One or more submitted accounts were not found in this order
+                      details:
+                        requested_count: 2
+                        matched_count: 1
+                        unmatched_count: 1
+                        unmatched_previews:
+                          - wrong:credential
+                evidence_invalid:
+                  value:
+                    error:
+                      code: evidence_invalid
+                      message: Screenshot is not a readable PNG, JPEG or WebP picture
+                      details:
+                        position: 2
+                evidence_too_large:
+                  value:
+                    error:
+                      code: evidence_too_large
+                      message: Each screenshot must be at most 2 MiB
+                      details:
+                        position: 1
+                        max_bytes: 2097152
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: Screenshots are being processed; retry with the same idempotency value after `Retry-After` seconds.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              example: 2
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                evidence_busy:
+                  value:
+                    error:
+                      code: evidence_busy
+                      message: Screenshots are being processed, retry in a few seconds
+                      details: null
+    get:
+      tags:
+        - Disputes
+      x-error-contract: datamoll
+      summary: List partner disputes
+      operationId: listProviderDisputes
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: size
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - pending
+              - resolved
+              - rejected
+      responses:
+        "200":
+          description: Partner disputes page.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderDisputeListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /disputes/{dispute_id}:
+    get:
+      tags:
+        - Disputes
+      x-error-contract: datamoll
+      summary: Get partner dispute
+      operationId: getProviderDispute
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: dispute_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+          example: 55
+      responses:
+        "200":
+          description: Dispute found.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/ProviderCacheControl"
+            Pragma:
+              $ref: "#/components/headers/ProviderPragma"
+            Expires:
+              $ref: "#/components/headers/ProviderExpires"
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimit-Limit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimit-Remaining"
+            RateLimit-Reset:
+              $ref: "#/components/headers/RateLimit-Reset"
+            X-Request-ID:
+              $ref: "#/components/headers/ProviderRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderDisputeResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Dispute not found for the authenticated partner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                dispute_not_found:
+                  value:
+                    error:
+                      code: dispute_not_found
+                      message: Dispute not found
+                      details: null
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /disputes/{dispute_id}/evidence/{position}:
+    get:
+      tags:
+        - Disputes
+      x-error-contract: datamoll
+      summary: Download dispute screenshot
+      description: |
+        One of the pictures you attached to your dispute (`1..evidence_count`).
+        At most 36 pictures a minute.
+      operationId: getProviderDisputeEvidence
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: dispute_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+          example: 55
+        - name: position
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 3
+          example: 1
+      responses:
+        "200":
+          description: "The picture, as a download (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: no-store`)."
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such picture for the authenticated partner (another partner's dispute, a position without a picture, or a picture deleted 90 days after the decision).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                evidence_not_found:
+                  value:
+                    error:
+                      code: evidence_not_found
+                      message: Screenshot not found
+                      details: null
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: Too many pictures are being read right now; retry after `Retry-After` seconds.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /disputes/{dispute_id}/reply-evidence/{position}:
+    get:
+      tags:
+        - Disputes
+      x-error-contract: datamoll
+      summary: Download decision screenshot
+      description: |
+        One of the pictures the Datamoll operator attached to the decision
+        (`1..reply_evidence_count`); available while the decision's reason is
+        shown to you (`admin_reason` is not null).
+      operationId: getProviderDisputeReplyEvidence
+      parameters:
+        - $ref: "#/components/parameters/ClientUserAgentHeader"
+        - name: dispute_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+          example: 55
+        - name: position
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 3
+          example: 1
+      responses:
+        "200":
+          description: "The picture, as a download (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: no-store`)."
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such picture for the authenticated partner (another partner's dispute, a position without a picture, or a picture deleted 90 days after the decision).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                evidence_not_found:
+                  value:
+                    error:
+                      code: evidence_not_found
+                      message: Screenshot not found
+                      details: null
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: Too many pictures are being read right now; retry after `Retry-After` seconds.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+components:
+  securitySchemes:
+    ProviderKeyHeader:
+      type: apiKey
+      in: header
+      name: X-Provider-Key
+      description: Canonical partner auth header. Value must be `<api_key>:<api_secret>`.
+  parameters:
+    ClientUserAgentHeader:
+      name: User-Agent
+      in: header
+      required: false
+      description: |
+        Recommended stable server-to-server client identity, for example
+        `partner-store/1.0 (+https://partner.example/support)`. Default generic
+        library values such as `Python-urllib/...` may be rejected by edge
+        protection before the request reaches Datamoll. Do not put credentials
+        in this header.
+      schema:
+        type: string
+      example: partner-store/1.0 (+https://partner.example/support)
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Page size.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+        default: 100
+      example: 100
+    AfterId:
+      name: after_id
+      in: query
+      required: false
+      description: Return rows with cursor id greater than this value.
+      schema:
+        type: integer
+        minimum: 1
+      example: 5
+    CreatedFrom:
+      name: created_from
+      in: query
+      required: false
+      description: Return rows created at or after this ISO 8601 timestamp.
+      schema:
+        type: string
+        format: date-time
+      example: "2026-04-13T00:00:00Z"
+    CreatedTo:
+      name: created_to
+      in: query
+      required: false
+      description: Return rows created at or before this ISO 8601 timestamp.
+      schema:
+        type: string
+        format: date-time
+      example: "2026-04-14T00:00:00Z"
+    OrderStatusQuery:
+      name: status
+      in: query
+      required: false
+      description: Filter orders by status.
+      schema:
+        type: string
+        enum:
+          - pending
+          - fulfilled
+          - cancelled
+      example: fulfilled
+    ProductIdQuery:
+      name: product_id
+      in: query
+      required: false
+      description: Filter rows by Datamoll product id.
+      schema:
+        type: integer
+        minimum: 1
+      example: 5
+    ExternalOrderIdQuery:
+      name: external_order_id
+      in: query
+      required: false
+      description: Filter orders by partner-side order id.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+      example: partner-order-10001
+    TransactionTypeQuery:
+      name: type
+      in: query
+      required: false
+      description: Filter balance history by visible ledger type.
+      schema:
+        type: string
+        enum:
+          - purchase
+          - credit
+          - debit
+          - dispute_refund
+      example: purchase
+    CategoryId:
+      name: category_id
+      in: query
+      required: false
+      description: Filter by category id.
+      schema:
+        type: integer
+        minimum: 1
+      example: 2
+    UpdatedSince:
+      name: updated_since
+      in: query
+      required: false
+      description: |
+        Return products updated since this ISO 8601 timestamp. This filter
+        includes product, partner mapping, inventory-visible, and localized-text
+        updates, but does not emit tombstones for removals; periodic full sync
+        is still required.
+      schema:
+        type: string
+        format: date-time
+      example: "2026-04-13T08:00:00Z"
+    LanguageQuery:
+      name: language
+      in: query
+      required: false
+      description: |
+        Preferred product content language. Supported canonical values are
+        `ru`, `en`, `vi`, `zh`. Compatible BCP 47 tags such as `en-US` or
+        `zh-CN` are normalized to the supported base language. This affects
+        product `name`/`description` and category labels when localized names
+        are available.
+      schema:
+        type: string
+        maxLength: 35
+      example: en
+    DescriptionQuery:
+      name: description
+      in: query
+      required: false
+      description: |
+        What `description` holds. `full` (default): the whole product
+        description, its FAQ, rules and refund policy blocks included; the
+        answer is the same as before this parameter. `product`: only the
+        text about the product, and the blocks come apart in `faq`, `rules`
+        and `refund_policy`, which are present only then. A block starts at
+        a line that holds only its heading (`FAQ`, `Rules`, `Refund policy`
+        or the same heading in `ru`, `vi`, `zh`, optionally after a bullet
+        or before a colon) and runs to the next block. When a block heading
+        repeats, the description is not split: `description` is the whole
+        text and the three fields are `null`.
+      schema:
+        type: string
+        enum:
+          - full
+          - product
+        default: full
+      example: product
+    AcceptLanguageHeader:
+      name: Accept-Language
+      in: header
+      required: false
+      description: |
+        Optional HTTP language preference fallback when query `language` is not
+        provided. Datamoll normalizes compatible BCP 47 tags to supported base
+        languages (`ru`, `en`, `vi`, `zh`).
+      schema:
+        type: string
+      example: en-US,en;q=0.9,ru;q=0.8
+    OnlyInStock:
+      name: only_in_stock
+      in: query
+      required: false
+      description: Return only products with `stock > 0`.
+      schema:
+        type: boolean
+        default: false
+      example: false
+    ProductId:
+      name: product_id
+      in: path
+      required: true
+      description: Datamoll product id.
+      schema:
+        type: integer
+        minimum: 1
+      example: 5
+  headers:
+    ProviderRequestId:
+      description: Correlation id for this request. Echoes a safe client-supplied `X-Request-ID` or contains a Datamoll-generated id.
+      schema:
+        type: string
+        maxLength: 128
+      example: partner-order-10001
+    ProviderCacheControl:
+      description: Sensitive provider responses must not be stored by caches.
+      schema:
+        type: string
+        example: no-store
+    ProviderPragma:
+      description: Compatibility no-cache directive for intermediaries.
+      schema:
+        type: string
+        example: no-cache
+    ProviderExpires:
+      description: Compatibility expiry marker indicating the response is already stale.
+      schema:
+        type: string
+        example: "0"
+    Retry-After:
+      description: Seconds until the next request should be retried.
+      schema:
+        type: integer
+        minimum: 1
+      example: 12
+    RateLimit-Limit:
+      description: Applied request quota for the current authenticated provider key and source IP bucket.
+      schema:
+        type: integer
+        minimum: 1
+      example: 240
+    RateLimit-Remaining:
+      description: Remaining requests in the current quota window.
+      schema:
+        type: integer
+        minimum: 0
+      example: 173
+    RateLimit-Reset:
+      description: Seconds until the current quota window resets.
+      schema:
+        type: integer
+        minimum: 0
+      example: 21
+  responses:
+    Unauthorized:
+      description: Missing, malformed, invalid, or inactive credentials.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+        WWW-Authenticate:
+          description: HTTP authentication challenge for the canonical `X-Provider-Key` contract.
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          examples:
+            missing_credentials:
+              value:
+                    error:
+                      code: missing_credentials
+                      message: Missing X-Provider-Key header
+                      details: null
+            invalid_credentials_format:
+              value:
+                    error:
+                      code: invalid_credentials_format
+                      message: X-Provider-Key must use <api_key>:<api_secret>
+                      details: null
+            invalid_credentials:
+              value:
+                error:
+                  code: invalid_credentials
+                  message: Invalid provider credentials
+                  details: null
+    Forbidden:
+      description: Request IP is not allowed for this partner.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          examples:
+            ip_not_allowed:
+              value:
+                error:
+                  code: ip_not_allowed
+                  message: Provider IP is not allowed
+                  details: null
+    ValidationError:
+      description: Request validation failed.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ValidationErrorEnvelope"
+          examples:
+            validation_error:
+              value:
+                error:
+                  code: VALIDATION_ERROR
+                  message: Request validation failed
+                  details:
+                    errors:
+                      - loc:
+                          - body
+                          - quantity
+                        msg: Input should be greater than or equal to 1
+                        type: greater_than_equal
+    LanguageOrValidationError:
+      description: Request validation failed or an unsupported `language` value was provided.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/ErrorEnvelope"
+              - $ref: "#/components/schemas/ValidationErrorEnvelope"
+          examples:
+            invalid_language:
+              value:
+                error:
+                  code: invalid_language
+                  message: Unsupported language. Use ru, en, vi, zh or a compatible BCP 47 tag like en-US.
+                  details: null
+            validation_error:
+              value:
+                error:
+                  code: VALIDATION_ERROR
+                  message: Request validation failed
+                  details:
+                    errors:
+                      - loc:
+                          - query
+                          - updated_since
+                        msg: Input should be a valid datetime
+                        type: datetime_parsing
+    LoginCodePhoneOrValidationError:
+      description: |
+        The body does not match the schema (`VALIDATION_ERROR`), or `phone`
+        is not a phone number (`invalid_phone`): send the phone from this
+        order's delivery line.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/ErrorEnvelope"
+              - $ref: "#/components/schemas/ValidationErrorEnvelope"
+          examples:
+            invalid_phone:
+              value:
+                error:
+                  code: invalid_phone
+                  message: Phone is invalid
+                  details: null
+            validation_error:
+              value:
+                error:
+                  code: VALIDATION_ERROR
+                  message: Request validation failed
+                  details:
+                    errors:
+                      - loc:
+                          - body
+                          - phone
+                        msg: Field required
+                        type: missing
+    OrderFound:
+      description: Order found.
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/ProviderCacheControl"
+        Pragma:
+          $ref: "#/components/headers/ProviderPragma"
+        Expires:
+          $ref: "#/components/headers/ProviderExpires"
+        RateLimit-Limit:
+          $ref: "#/components/headers/RateLimit-Limit"
+        RateLimit-Remaining:
+          $ref: "#/components/headers/RateLimit-Remaining"
+        RateLimit-Reset:
+          $ref: "#/components/headers/RateLimit-Reset"
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ProviderOrderResponse"
+          examples:
+            success:
+              value:
+                order_id: 4012
+                external_order_id: partner-order-10001
+                status: fulfilled
+                payment_status: paid
+                product_id: 5
+                quantity: 1
+                unit_price: "10.00"
+                total_amount: "10.00"
+                currency: USD
+                items:
+                  - login:password
+                created_at: "2026-04-13T08:10:00Z"
+                reused_existing: true
+    OrderProcessing:
+      description: |
+        The order was durably accepted and is still `accepted` or `processing`.
+        This is not a failed purchase and it does not contain delivered
+        credentials. Poll the original `external_order_id` or retry the original
+        POST with exactly the same idempotency key. Datamoll may disable this
+        default behavior for an individual partner during compatibility work.
+        When a bulk order is assembled incrementally, `details` may also include
+        additive `requested_quantity` and `delivered_quantity` progress fields.
+        Credentials are still returned only by the final `200`.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/Retry-After"
+        Cache-Control:
+          $ref: "#/components/headers/ProviderCacheControl"
+        Pragma:
+          $ref: "#/components/headers/ProviderPragma"
+        Expires:
+          $ref: "#/components/headers/ProviderExpires"
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          examples:
+            accepted:
+              value:
+                error:
+                  code: order_processing
+                  message: Order was accepted and is still processing. Retry with the same Idempotency-Key or query the order status before creating a new key.
+                  details:
+                    operation_id: 41
+                    status: accepted
+                    external_order_id: partner-order-10001
+                    requested_quantity: 100
+                    delivered_quantity: 47
+                    retry: same_idempotency_key
+    OrderNotFound:
+      description: Order not found for the authenticated partner.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          examples:
+            order_not_found:
+              value:
+                error:
+                  code: order_not_found
+                  message: Order not found
+                  details: null
+    RateLimited:
+      description: |
+        Too many requests for this provider bucket. The baseline public quota is
+        240 requests per 60 seconds for the authenticated provider key and
+        source IP bucket. Datamoll may also apply an aggregate source-IP abuse
+        guard, so response headers remain the source of truth for pacing.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/Retry-After"
+        RateLimit-Limit:
+          $ref: "#/components/headers/RateLimit-Limit"
+        RateLimit-Remaining:
+          $ref: "#/components/headers/RateLimit-Remaining"
+        RateLimit-Reset:
+          $ref: "#/components/headers/RateLimit-Reset"
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          examples:
+            rate_limited:
+              value:
+                error:
+                  code: "429"
+                  message: Too many requests
+                  details: null
+    LoginCodeOrderFound:
+      description: Phones of the order and whether each can still get a code.
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/ProviderCacheControl"
+        RateLimit-Limit:
+          $ref: "#/components/headers/RateLimit-Limit"
+        RateLimit-Remaining:
+          $ref: "#/components/headers/RateLimit-Remaining"
+        RateLimit-Reset:
+          $ref: "#/components/headers/RateLimit-Reset"
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ProviderLoginCodeOrderResponse"
+          example:
+            order_id: 4012
+            external_order_id: partner-order-10001
+            available_until: "2026-10-31T09:00:00Z"
+            accounts:
+              - phone: "+447700900123"
+                status: available
+                available_until: "2026-10-31T09:00:00Z"
+              - phone: "+447700900456"
+                status: used
+                available_until: "2026-10-31T09:00:00Z"
+    LoginCodeOrderNotFound:
+      description: Order not found for the authenticated partner, or login codes are switched off.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          examples:
+            order_not_found:
+              value:
+                error:
+                  code: order_not_found
+                  message: Order not found for this partner
+                  details: null
+            login_code_unavailable:
+              value:
+                error:
+                  code: login_code_unavailable
+                  message: Login codes are not available
+                  details: null
+    LoginCodeOrderNotDelivered:
+      description: "The order is not delivered: it is still processing or was cancelled. Codes are available only for a `fulfilled` order."
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          examples:
+            order_not_fulfilled:
+              value:
+                error:
+                  code: order_not_fulfilled
+                  message: Order is not delivered yet
+                  details: null
+    LoginCodeRefused:
+      description: |
+        A code cannot be issued for this account. `already_used` and `blocked`
+        are final: the code was issued once, or the account can no longer
+        receive codes (open a dispute for it).
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          examples:
+            already_used:
+              value:
+                error:
+                  code: already_used
+                  message: The login code for this account was already issued
+                  details: null
+            blocked:
+              value:
+                error:
+                  code: blocked
+                  message: This account can no longer receive a login code
+                  details: null
+            window_closed:
+              value:
+                error:
+                  code: window_closed
+                  message: Login codes are no longer available for this order
+                  details: null
+            order_not_fulfilled:
+              value:
+                error:
+                  code: order_not_fulfilled
+                  message: Order is not delivered yet
+                  details: null
+            login_code_unavailable:
+              value:
+                error:
+                  code: login_code_unavailable
+                  message: Login codes are not available for this account
+                  details: null
+    LoginCodeRateLimited:
+      description: |
+        Too many requests. `429` is the shared limit of `prepare` and `collect`
+        (60 per minute per key); `rate_limited` is the limit on calls that
+        reach the code service (20 per minute per partner, under a shared
+        limit for all partners). Both carry `Retry-After`; a code that already
+        arrived is kept.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/Retry-After"
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          examples:
+            request_limit:
+              value:
+                error:
+                  code: "429"
+                  message: Too many requests
+                  details: null
+            rate_limited:
+              value:
+                error:
+                  code: rate_limited
+                  message: Too many login code requests, try again later
+                  details: null
+    LoginCodeBusy:
+      description: |
+        `retry_later`: the code service is busy or unreachable, or other
+        codes of the same partner are being fetched at that moment; call
+        again after `Retry-After` seconds, a code that already arrived is
+        kept. If the same phone still gets `retry_later` after 2 minutes,
+        stop and contact support with `X-Request-ID`.
+        `login_code_unavailable`: login codes are switched off for now; do not
+        offer code login until the phone list shows `available` again.
+        `unknown`: the code service did not answer and the code may already
+        be issued; do not call `prepare` again, contact support with
+        `X-Request-ID`.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/Retry-After"
+        X-Request-ID:
+          $ref: "#/components/headers/ProviderRequestId"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          examples:
+            retry_later:
+              value:
+                error:
+                  code: retry_later
+                  message: Too many login code requests right now, try again shortly
+                  details: null
+            login_code_unavailable:
+              value:
+                error:
+                  code: login_code_unavailable
+                  message: Login codes are not available right now
+                  details: null
+            unknown:
+              value:
+                error:
+                  code: unknown
+                  message: The login code service did not answer, contact support
+                  details: null
+  schemas:
+    DecimalString:
+      type: string
+      description: Decimal value returned as a string to avoid floating-point rounding.
+      pattern: "^-?\\d+(\\.\\d{1,8})?$"
+      example: "10.00"
+    ErrorObject:
+      type: object
+      description: Machine-readable Datamoll External error object.
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable error code. Integrations should branch on this value, not on `message`.
+          example: out_of_stock
+        message:
+          type: string
+          description: Human-readable diagnostic message.
+          example: "Not enough provider stock. Requested: 2, available: 0"
+        details:
+          type: object
+          additionalProperties: true
+          nullable: true
+          description: Optional machine-readable error details.
+          example:
+            requested: 2
+            available: 0
+    ErrorEnvelope:
+      type: object
+      description: Standard Datamoll External error envelope.
+      required:
+        - error
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorObject"
+      example:
+        error:
+          code: out_of_stock
+          message: "Not enough provider stock. Requested: 2, available: 0"
+          details:
+            requested: 2
+            available: 0
+    ValidationErrorItem:
+      type: object
+      description: One FastAPI/Pydantic validation error item.
+      required:
+        - loc
+        - msg
+        - type
+      properties:
+        loc:
+          type: array
+          description: Location of the invalid value in the request.
+          items:
+            oneOf:
+              - type: string
+              - type: integer
+          example:
+            - body
+            - quantity
+        msg:
+          type: string
+          description: Human-readable validation message.
+          example: Input should be greater than or equal to 1
+        type:
+          type: string
+          description: Stable validation error type from Pydantic.
+          example: greater_than_equal
+    ValidationErrorEnvelope:
+      type: object
+      description: Validation error envelope returned for invalid query parameters, headers, or JSON bodies.
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          description: Validation error metadata and item list.
+          required:
+            - code
+            - message
+            - details
+          properties:
+            code:
+              type: string
+              description: Always `VALIDATION_ERROR` for request validation failures.
+              example: VALIDATION_ERROR
+            message:
+              type: string
+              description: Human-readable summary.
+              example: Request validation failed
+            details:
+              type: object
+              description: Validation error details.
+              required:
+                - errors
+              properties:
+                errors:
+                  type: array
+                  description: Individual validation failures.
+                  items:
+                    $ref: "#/components/schemas/ValidationErrorItem"
+      example:
+        error:
+          code: VALIDATION_ERROR
+          message: Request validation failed
+          details:
+            errors:
+              - loc:
+                  - body
+                  - quantity
+                msg: Input should be greater than or equal to 1
+                type: greater_than_equal
+    ProviderBalanceResponse:
+      type: object
+      required:
+        - partner_id
+        - balance
+        - total_balance
+        - held_balance
+        - active_holds_count
+        - credit_limit
+        - available_balance
+        - currency
+      properties:
+        partner_id:
+          type: integer
+          example: 72
+        balance:
+          $ref: "#/components/schemas/DecimalString"
+        total_balance:
+          $ref: "#/components/schemas/DecimalString"
+        held_balance:
+          $ref: "#/components/schemas/DecimalString"
+        active_holds_count:
+          type: integer
+          minimum: 0
+          description: Number of active purchase holds included in held_balance.
+        credit_limit:
+          $ref: "#/components/schemas/DecimalString"
+        available_balance:
+          $ref: "#/components/schemas/DecimalString"
+        currency:
+          type: string
+          example: USD
+    ProviderCategory:
+      type: object
+      required:
+        - category_id
+        - name
+        - slug
+        - parent_id
+        - description
+        - icon
+        - sort_order
+        - product_count
+      properties:
+        category_id:
+          type: integer
+          example: 2
+        name:
+          type: string
+          example: Accounts
+        slug:
+          type: string
+          example: accounts
+        parent_id:
+          type: integer
+          nullable: true
+          example: null
+        parent_name:
+          type: string
+          nullable: true
+          example: null
+        description:
+          type: string
+          nullable: true
+          example: null
+        icon:
+          type: string
+          nullable: true
+          example: null
+        sort_order:
+          type: integer
+          example: 0
+        product_count:
+          type: integer
+          minimum: 0
+          example: 15
+    ProviderCategoriesResponse:
+      type: object
+      required:
+        - partner_id
+        - items
+      properties:
+        partner_id:
+          type: integer
+          example: 72
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProviderCategory"
+    ProviderProduct:
+      type: object
+      required:
+        - product_id
+        - name
+        - price
+        - currency
+        - stock
+        - min_order
+        - max_order
+        - category_id
+        - category_name
+        - description
+        - country
+        - image_url
+        - content_language
+        - available_languages
+        - fallback_applied
+        - updated_at
+      properties:
+        product_id:
+          type: integer
+          example: 5
+        name:
+          type: string
+          example: Facebook USA
+        price:
+          $ref: "#/components/schemas/DecimalString"
+        currency:
+          type: string
+          example: USD
+        stock:
+          type: integer
+          minimum: 0
+          example: 12
+        min_order:
+          type: integer
+          minimum: 1
+          example: 1
+        max_order:
+          type: integer
+          nullable: true
+          minimum: 1
+          example: 3
+        category_id:
+          type: integer
+          nullable: true
+          example: 2
+        category_name:
+          type: string
+          nullable: true
+          example: Accounts
+        description:
+          type: string
+          nullable: true
+          description: |
+            The product description. With `description=full` (default) the
+            whole text, its FAQ, rules and refund policy blocks included; with
+            `description=product` only the text about the product.
+          example: Fresh accounts
+        faq:
+          type: string
+          nullable: true
+          description: |
+            Present only with `description=product`: the FAQ block of the
+            description without its heading, in the language of
+            `description`; `null` when the product has none. The field does
+            not change `updated_at`: when you start using it, re-read the full
+            catalog once, without `updated_since`.
+          example: "Q: How do I log in?\nA: Use the token from the order."
+        rules:
+          type: string
+          nullable: true
+          description: |
+            Present only with `description=product`: the rules block of the
+            description without its heading, in the language of
+            `description`; `null` when the product has none.
+          example: Check the accounts within 24 hours.
+        refund_policy:
+          type: string
+          nullable: true
+          description: |
+            Present only with `description=product`: the refund policy block
+            of the description without its heading, in the language of
+            `description`; `null` when the product has none.
+          example: An account that does not log in is replaced.
+        country:
+          type: string
+          nullable: true
+          example: us
+        image_url:
+          type: string
+          format: uri
+          nullable: true
+          example: https://datamollcore.com/static/avatars/5/avatar.png
+        content_language:
+          type: string
+          example: en
+        available_languages:
+          type: array
+          items:
+            type: string
+          example:
+            - ru
+            - en
+        fallback_applied:
+          type: boolean
+          example: false
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2026-04-13T08:00:00Z"
+        telegram_login_code:
+          type: boolean
+          description: |
+            Present, and `true`, only on Telegram products that support login
+            codes through this API: their accounts are delivered as one line
+            `+phone|link`, and after the purchase the code
+            and the 2FA password come from `POST /login-code/prepare` and
+            `POST /login-code/collect`. Every other product, including a
+            Telegram product without login codes, omits the field. The answer
+            for a bought account is `GET /orders/{order_id}/login-code`. The
+            field does not change `updated_at`: when you start using it,
+            re-read the full catalog once, without `updated_since`.
+          example: true
+        telegram_order_archive:
+          type: boolean
+          description: |
+            Present, and `true`, only on Telegram products whose order can be
+            created with one archive for all its accounts. Every other product
+            omits the field. It does not change `updated_at`: when you start
+            using it, re-read the full catalog once, without `updated_since`.
+            Rules: section Telegram, part 1.
+          example: true
+    ProviderCatalogResponse:
+      type: object
+      required:
+        - partner_id
+        - items
+        - limit
+        - has_more
+        - next_after_id
+        - only_in_stock
+        - category_id
+        - updated_since
+      properties:
+        partner_id:
+          type: integer
+          example: 72
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProviderProduct"
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 500
+          example: 100
+        has_more:
+          type: boolean
+          example: false
+        next_after_id:
+          type: integer
+          nullable: true
+          example: null
+        only_in_stock:
+          type: boolean
+          example: false
+        category_id:
+          type: integer
+          nullable: true
+          example: null
+        updated_since:
+          type: string
+          format: date-time
+          nullable: true
+          example: null
+    ProviderOrderRequest:
+      type: object
+      required:
+        - product_id
+        - quantity
+      properties:
+        product_id:
+          type: integer
+          minimum: 1
+          example: 5
+        quantity:
+          type: integer
+          minimum: 1
+          example: 1
+        external_order_id:
+          type: string
+          nullable: true
+          maxLength: 255
+          example: partner-order-10001
+        archive:
+          type: boolean
+          nullable: true
+          description: |
+            Telegram products with `telegram_order_archive: true` only: ask for
+            one archive with the files of the whole order. Omit it (or send
+            `false`) for an ordinary order. A JSON boolean only: `"true"` or `1`
+            is a validation error. Rules: section Telegram, part 1.
+          example: true
+        archive_fallback:
+          type: boolean
+          nullable: true
+          description: |
+            Only together with `archive: true`: deliver an ordinary order by the
+            same request when the archive cannot be assembled. A JSON boolean
+            only; `true` without `archive: true` is a validation error. Rules:
+            section Telegram, part 1.
+    ProviderOrderResponse:
+      type: object
+      required:
+        - order_id
+        - status
+        - payment_status
+        - product_id
+        - quantity
+        - unit_price
+        - total_amount
+        - currency
+        - items
+        - external_order_id
+        - created_at
+        - reused_existing
+      properties:
+        order_id:
+          type: integer
+          example: 4012
+        external_order_id:
+          type: string
+          nullable: true
+          example: partner-order-10001
+        status:
+          type: string
+          example: fulfilled
+        payment_status:
+          type: string
+          example: paid
+        product_id:
+          type: integer
+          example: 5
+        quantity:
+          type: integer
+          minimum: 1
+          example: 1
+        unit_price:
+          $ref: "#/components/schemas/DecimalString"
+        total_amount:
+          $ref: "#/components/schemas/DecimalString"
+        currency:
+          type: string
+          example: USD
+        items:
+          type: array
+          description: Delivered credentials.
+          items:
+            type: string
+          example:
+            - login:password
+        created_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2026-04-13T08:10:00Z"
+        reused_existing:
+          type: boolean
+          example: false
+        archive_url:
+          type: string
+          format: uri
+          description: |
+            Present only on a fulfilled Telegram order created with
+            `archive: true` and assembled as one batch: one ZIP with the files of
+            every account of the order. Absent on every other order. Details:
+            section Telegram, part 3.
+          example: https://files.example.com/oarc/4012.1.1778668200.5f2c9a1b7d3e4f6a8b0c1d2e
+    ProviderOrderSummary:
+      type: object
+      required:
+        - order_id
+        - status
+        - payment_status
+        - product_id
+        - quantity
+        - unit_price
+        - total_amount
+        - currency
+        - external_order_id
+        - created_at
+      properties:
+        order_id:
+          type: integer
+          example: 4012
+        external_order_id:
+          type: string
+          nullable: true
+          example: partner-order-10001
+        status:
+          type: string
+          example: fulfilled
+        payment_status:
+          type: string
+          example: paid
+        product_id:
+          type: integer
+          example: 5
+        quantity:
+          type: integer
+          minimum: 1
+          example: 1
+        unit_price:
+          $ref: "#/components/schemas/DecimalString"
+        total_amount:
+          $ref: "#/components/schemas/DecimalString"
+        currency:
+          type: string
+          example: USD
+        created_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2026-04-13T08:10:00Z"
+    ProviderOrderListResponse:
+      type: object
+      required:
+        - partner_id
+        - items
+        - limit
+        - has_more
+        - next_after_id
+        - after_id
+        - status
+        - product_id
+        - external_order_id
+        - created_from
+        - created_to
+      properties:
+        partner_id:
+          type: integer
+          example: 72
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProviderOrderSummary"
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 500
+          example: 100
+        has_more:
+          type: boolean
+          example: false
+        next_after_id:
+          type: integer
+          nullable: true
+          example: null
+        after_id:
+          type: integer
+          nullable: true
+          example: null
+        status:
+          type: string
+          nullable: true
+          example: fulfilled
+        product_id:
+          type: integer
+          nullable: true
+          example: null
+        external_order_id:
+          type: string
+          nullable: true
+          example: null
+        created_from:
+          type: string
+          format: date-time
+          nullable: true
+          example: null
+        created_to:
+          type: string
+          format: date-time
+          nullable: true
+          example: null
+    ProviderTransactionResponse:
+      type: object
+      required:
+        - id
+        - type
+        - amount
+        - balance_after
+        - currency
+        - product_id
+        - product_name
+        - quantity
+        - reference_id
+        - order_id
+        - external_order_id
+        - description
+        - created_by
+        - created_at
+      properties:
+        id:
+          type: integer
+          example: 501
+        type:
+          type: string
+          enum:
+            - purchase
+            - credit
+            - debit
+            - dispute_refund
+          example: purchase
+        amount:
+          $ref: "#/components/schemas/DecimalString"
+        balance_after:
+          $ref: "#/components/schemas/DecimalString"
+        currency:
+          type: string
+          example: USD
+        product_id:
+          type: integer
+          nullable: true
+          example: 5
+        product_name:
+          type: string
+          nullable: true
+          example: Facebook USA
+        quantity:
+          type: integer
+          nullable: true
+          example: 1
+        reference_id:
+          type: string
+          nullable: true
+          example: provider_purchase:4012
+        order_id:
+          type: integer
+          nullable: true
+          example: 4012
+        external_order_id:
+          type: string
+          nullable: true
+          example: partner-order-10001
+        description:
+          type: string
+          nullable: true
+          description: Public-facing description. Manual admin adjustments may use a generic text.
+          example: partner-order-10001
+        created_by:
+          type: string
+          nullable: true
+          description: Public source label such as `provider_api`, `cryptopay:webhook`, `telegram_stars:payment`, or `datamoll`; never an internal operator username.
+          example: provider_api
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-04-13T08:10:00Z"
+    ProviderTransactionListResponse:
+      type: object
+      required:
+        - partner_id
+        - items
+        - limit
+        - has_more
+        - next_after_id
+        - after_id
+        - type
+        - created_from
+        - created_to
+      properties:
+        partner_id:
+          type: integer
+          example: 72
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProviderTransactionResponse"
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 500
+          example: 100
+        has_more:
+          type: boolean
+          example: false
+        next_after_id:
+          type: integer
+          nullable: true
+          example: null
+        after_id:
+          type: integer
+          nullable: true
+          example: null
+        type:
+          type: string
+          nullable: true
+          example: purchase
+        created_from:
+          type: string
+          format: date-time
+          nullable: true
+          example: null
+        created_to:
+          type: string
+          format: date-time
+          nullable: true
+          example: null
+    ProviderLoginCodeAccount:
+      type: object
+      required:
+        - phone
+        - status
+      properties:
+        phone:
+          type: string
+          description: Phone as delivered in the account line.
+          example: "+447700900123"
+        status:
+          type: string
+          enum:
+            - available
+            - used
+            - unavailable
+          example: available
+        available_until:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Last moment a code can be requested for this phone, at most 30 days
+            after the order. The files link of its delivery line stops working
+            at the same time.
+          example: "2026-10-31T09:00:00Z"
+    ProviderLoginCodeOrderResponse:
+      type: object
+      required:
+        - order_id
+        - accounts
+      properties:
+        order_id:
+          type: integer
+          example: 4012
+        external_order_id:
+          type: string
+          nullable: true
+          example: partner-order-10001
+        available_until:
+          type: string
+          format: date-time
+          nullable: true
+          description: The earliest `available_until` of the order's phones.
+          example: "2026-10-31T09:00:00Z"
+        accounts:
+          type: array
+          description: One entry per phone. Accounts without a phone are not listed.
+          items:
+            $ref: "#/components/schemas/ProviderLoginCodeAccount"
+    ProviderLoginCodePrepareRequest:
+      type: object
+      required:
+        - phone
+      properties:
+        order_id:
+          type: integer
+          nullable: true
+          minimum: 1
+          description: Datamoll order id returned by `POST /orders`. Pass this or `external_order_id`.
+          example: 4012
+        external_order_id:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 255
+          description: Partner order id sent to `POST /orders`. Pass this or `order_id`.
+          example: partner-order-10001
+        phone:
+          type: string
+          minLength: 7
+          maxLength: 32
+          description: Phone from the delivered line, with or without `+`.
+          example: "+447700900123"
+    ProviderLoginCodePrepareResponse:
+      type: object
+      required:
+        - status
+        - request_id
+        - reused
+      properties:
+        status:
+          type: string
+          enum:
+            - prepared
+        request_id:
+          type: string
+          description: Pass it to `POST /login-code/collect`.
+          example: Hq1V2r0lqYkq3n9eZ6m0dYp8rW2x5a7T
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: The request expires 5 minutes after it starts. UTC; the value may carry fractions of a second.
+          example: "2026-10-01T09:05:00.062066Z"
+        reused:
+          type: boolean
+          description: "`true` when a live request for this phone was returned instead of a new one."
+          example: false
+    ProviderLoginCodeCollectRequest:
+      type: object
+      required:
+        - request_id
+      properties:
+        request_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: Hq1V2r0lqYkq3n9eZ6m0dYp8rW2x5a7T
+    ProviderLoginCodeCollectResponse:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - pending
+            - timeout
+            - delivered
+            - expired
+          example: delivered
+        code:
+          type: string
+          nullable: true
+          description: Telegram confirmation code; only with `delivered`.
+          example: "48213"
+        password:
+          type: string
+          nullable: true
+          description: 2FA password of the account; `null` when it has none.
+          example: correct-horse
+        has_2fa:
+          type: boolean
+          nullable: true
+          example: true
+        replayed:
+          type: boolean
+          nullable: true
+          description: "`true` when the answer repeats a delivered code after a lost response."
+          example: false
+    ProviderDisputeCreateRequest:
+      type: object
+      required:
+        - reason
+      properties:
+        order_id:
+          type: integer
+          nullable: true
+          minimum: 1
+          description: Datamoll order id returned by `POST /orders`.
+          example: 4012
+        external_order_id:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Partner order id originally sent to `POST /orders`.
+          example: partner-order-10001
+        external_dispute_id:
+          type: string
+          nullable: true
+          maxLength: 255
+          description: Partner-side dispute/ticket id. Can also serve as idempotency key.
+          example: ticket-555
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 5000
+          example: Account credentials are invalid
+        items:
+          type: array
+          nullable: true
+          maxItems: 1000
+          description: |
+            Optional delivered credential lines being disputed. Each line must
+            be exactly the same string returned in the original order response
+            `items` array. Datamoll hashes each submitted line internally and
+            matches it against accounts from the referenced order. Omit or send
+            `null` to dispute the whole order.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 10000
+          example:
+            - login:password
+        evidence:
+          type: array
+          nullable: true
+          maxItems: 3
+          description: |
+            Optional screenshots (PNG, JPEG or WebP, at most 2 MiB each, each
+            side at most 10000 px). The type is read from the file itself;
+            metadata is removed before the picture is stored.
+          items:
+            $ref: "#/components/schemas/DisputeEvidence"
+    DisputeEvidence:
+      type: object
+      additionalProperties: false
+      required:
+        - content_type
+        - data
+      properties:
+        content_type:
+          type: string
+          minLength: 6
+          maxLength: 32
+          description: Declared type (`image/png`, `image/jpeg` or `image/webp`); informational, the file's own signature decides.
+          example: image/png
+        data:
+          type: string
+          format: byte
+          minLength: 8
+          maxLength: 2900000
+          description: The picture as standard base64 (no `data:` prefix, no line breaks).
+    ProviderDisputeItemResponse:
+      type: object
+      required:
+        - id
+        - product_id
+        - status
+        - resolution
+        - partner_refund_amount
+        - submitted_preview
+        - created_at
+        - resolved_at
+      properties:
+        id:
+          type: integer
+          example: 70
+        product_id:
+          type: integer
+          nullable: true
+          example: 5
+        status:
+          type: string
+          enum:
+            - pending
+            - refunded
+            - rejected
+          example: pending
+        resolution:
+          type: string
+          nullable: true
+          enum:
+            - refund
+            - reject
+            - null
+          description: Public resolution. Refund variants do not reveal supplier-debit policy.
+          example: null
+        partner_refund_amount:
+          $ref: "#/components/schemas/DecimalString"
+        submitted_preview:
+          type: string
+          nullable: true
+          example: login:password
+        created_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2026-05-08T10:00:00Z"
+        resolved_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: null
+    ProviderDisputeResponse:
+      type: object
+      required:
+        - id
+        - channel_id
+        - partner_name
+        - order_id
+        - external_order_id
+        - external_dispute_id
+        - product_id
+        - product_name
+        - status
+        - resolution
+        - reason
+        - admin_reason
+        - requested_count
+        - matched_count
+        - refund_amount
+        - created_at
+        - resolved_at
+        - reused_existing
+        - items
+      properties:
+        id:
+          type: integer
+          example: 55
+        channel_id:
+          type: integer
+          example: 72
+        partner_name:
+          type: string
+          nullable: true
+          example: Partner Store
+        order_id:
+          type: integer
+          example: 4012
+        external_order_id:
+          type: string
+          nullable: true
+          example: partner-order-10001
+        external_dispute_id:
+          type: string
+          nullable: true
+          example: ticket-555
+        product_id:
+          type: integer
+          nullable: true
+          example: 5
+        product_name:
+          type: string
+          nullable: true
+          example: null
+        status:
+          type: string
+          enum:
+            - pending
+            - resolved
+            - rejected
+          example: pending
+        resolution:
+          type: string
+          nullable: true
+          enum:
+            - refund
+            - reject
+            - null
+          description: Public resolution. `refund` covers all approved refund variants without exposing supplier-debit policy.
+          example: null
+        reason:
+          type: string
+          example: Account credentials are invalid
+        admin_reason:
+          type: string
+          nullable: true
+          example: null
+        requested_count:
+          type: integer
+          minimum: 0
+          example: 1
+        matched_count:
+          type: integer
+          minimum: 0
+          example: 1
+        refund_amount:
+          $ref: "#/components/schemas/DecimalString"
+        created_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2026-05-08T10:00:00Z"
+        resolved_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: null
+        reused_existing:
+          type: boolean
+          example: false
+        evidence_count:
+          type: integer
+          minimum: 0
+          maximum: 3
+          description: Your screenshots of this dispute that can be downloaded now (0 after their deletion, 90 days after the decision).
+          example: 1
+        reply_evidence_count:
+          type: integer
+          minimum: 0
+          maximum: 3
+          description: The operator's screenshots of the decision that can be downloaded now.
+          example: 0
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProviderDisputeItemResponse"
+    ProviderDisputeListResponse:
+      type: object
+      required:
+        - items
+        - total
+        - page
+        - size
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProviderDisputeResponse"
+        total:
+          type: integer
+          minimum: 0
+          example: 1
+        page:
+          type: integer
+          minimum: 1
+          example: 1
+        size:
+          type: integer
+          minimum: 1
+          example: 20
